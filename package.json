@@ -1,0 +1,65 @@
+{
+  "name": "forkit-cli",
+  "version": "0.4.3",
+  "description": "Run Claude Code, Codex, Cursor and any coding agent in parallel without collisions: file claims, merge checks, patches between agents, permission requests, approved plans and fan-outs of up to 1,000 agents.",
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "ai-agents",
+    "coding-agents",
+    "ai-coding",
+    "multi-agent",
+    "parallel-agents",
+    "agent-swarm",
+    "agent-orchestration",
+    "agent-coordination",
+    "claude-code",
+    "claude",
+    "codex",
+    "openai-codex",
+    "cursor",
+    "github-copilot",
+    "gemini-cli",
+    "devin",
+    "aider",
+    "fan-out",
+    "merge-conflicts",
+    "git-worktree",
+    "file-locking",
+    "human-in-the-loop",
+    "permissions",
+    "approval",
+    "code-review",
+    "ci",
+    "cli",
+    "devtools"
+  ],
+  "homepage": "https://forkit-mcp.com",
+  "type": "module",
+  "bin": {
+    "forkit": "forkit.mjs"
+  },
+  "files": [
+    "DATA.md",
+    "LICENSE",
+    "README.md",
+    "forkit-hook.mjs",
+    "forkit.mjs",
+    "handoff.mjs",
+    "supervise.mjs"
+  ],
+  "engines": {
+    "node": ">=18.17"
+  },
+  "license": "MIT",
+  "scripts": {
+    "prepack": "cp ../claude-code/forkit/hooks/forkit-hook.mjs ./forkit-hook.mjs"
+  },
+  "bugs": {
+    "url": "https://github.com/augth7/forkit-cli/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/augth7/forkit-cli.git"
+  }
+}
