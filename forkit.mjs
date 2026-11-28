@@ -16,7 +16,7 @@
 import { spawn, execFileSync, spawnSync } from 'node:child_process';
 import { readFileSync, writeFileSync, mkdirSync, chmodSync, copyFileSync, existsSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { join, basename, dirname } from 'node:path';
+import { join, basename, dirname, relative } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { repoCredentialHelper, REPO_HOSTS, mergeCheck, mergeReason } from './forkit-hook.mjs';
@@ -755,45 +755,90 @@ async function plan(argv) {
 }
 
 /**
- * forkit import humanlayer [DIR] [--dry-run]: HumanLayer's task files (.humanlayer/tasks/<slug>/, HumanLayer Cloud
- * closes after Factory bought it) become Forkit plans people review and approve. Each task's plan file (plan.md, else
- * implementation-plan.md, else the newest *plan*.md) is the plan; research, design and structure documents follow it
- * as an appendix. The title is the plan's first heading, else the slug.
+ * forkit import humanlayer [DIR] [--dry-run] [--all]: HumanLayer plans become Forkit plans people review and approve.
+ * Two layouts, read when present:
+ * - thoughts/<shared|person>/plans/*.md (HumanLayer's create_plan command, by far the most common): one plan per
+ *   file; research documents the plan names (thoughts/.../research/*.md) follow it as an appendix. The 10 newest by
+ *   the date at the front of the file name unless --all, so a busy repository does not fill the inbox. Front matter
+ *   is dropped; "Phase 1…" headings stay inside the plan (they are steps, not approvals).
+ * - .humanlayer/tasks/<slug>/ (HumanLayer Cloud, closed after Factory bought it): each task's plan file (plan.md, else
+ *   implementation-plan.md, else the newest *plan*.md) is the plan; research, design and structure documents follow.
+ * The title is the plan's first heading, else the file name or slug in words.
  */
 async function importCmd(argv) {
   const [what, ...rest] = argv;
-  if (what !== 'humanlayer') throw new Error('Usage: forkit import humanlayer [DIR] [--dry-run]');
+  if (what !== 'humanlayer') throw new Error('Usage: forkit import humanlayer [DIR] [--dry-run] [--all]');
   const dir = rest.find(a => !a.startsWith('--')) ?? process.cwd();
   const dry = rest.includes('--dry-run');
-  const root = join(dir, '.humanlayer', 'tasks');
-  if (!existsSync(root)) throw new Error(`No .humanlayer/tasks folder in ${dir}`);
+  const all = rest.includes('--all');
   const { readdirSync, statSync } = await import('node:fs');
+  const isDir = (p) => { try { return statSync(p).isDirectory(); } catch { return false; } };
   const say = (t) => process.stdout.write(`${t}\n`);
-  const cfg = dry ? null : config();
-  const slugs = readdirSync(root).filter(d => { try { return statSync(join(root, d)).isDirectory(); } catch { return false; } }).sort();
-  if (!slugs.length) { say('No tasks found.'); return; }
+  const words = (name) => { const w = name.replace(/\.md$/i, '').replace(/^\d{4}-\d{2}-\d{2}-?/, '').replace(/[-_]+/g, ' ').trim(); return w.charAt(0).toUpperCase() + w.slice(1); };
+  const noFront = (t) => t.replace(/^﻿?---\r?\n[\s\S]*?\r?\n---\r?\n+/, '');
+  /** { label, title, body, notes } for each plan found. */
+  const items = [];
+
+  const tasks = join(dir, '.humanlayer', 'tasks');
+  const thoughts = join(dir, 'thoughts');
+  if (!isDir(tasks) && !isDir(thoughts)) throw new Error(`No HumanLayer plans in ${dir}: looked for .humanlayer/tasks/ and thoughts/*/plans/`);
+
+  if (isDir(tasks)) {
+    for (const slug of readdirSync(tasks).filter(d => isDir(join(tasks, d))).sort()) {
+      const folder = join(tasks, slug);
+      const md = readdirSync(folder).filter(f => f.endsWith('.md'));
+      const byTime = (a, b) => statSync(join(folder, b)).mtimeMs - statSync(join(folder, a)).mtimeMs;
+      // HumanLayer Cloud numbers its steps (01-questions.md … 04-plan.md): a name is read without its "NN-".
+      const named = (base) => md.find(f => f.replace(/^\d+[-_]/, '') === base);
+      const planFile = named('plan.md') ?? named('implementation-plan.md') ?? md.filter(f => /plan/i.test(f)).sort(byTime)[0];
+      if (!planFile) { say(`${slug}: no plan file, skipped`); continue; }
+      const extras = ['questions.md', 'research.md', 'design.md', 'design-discussion.md', 'structure.md', 'structure-outline.md'].map(named).filter(f => f && f !== planFile);
+      items.push({ label: slug, line: `${slug}: ${planFile}${extras.length ? ` (+ ${extras.join(', ')})` : ''}`, file: join(folder, planFile), fallback: words(slug), extras: extras.map(f => ({ name: f, path: join(folder, f) })) });
+    }
+  }
+
+  if (isDir(thoughts)) {
+    const found = [];
+    for (const owner of readdirSync(thoughts).filter(d => isDir(join(thoughts, d))).sort()) {
+      const plansDir = join(thoughts, owner, 'plans');
+      if (!isDir(plansDir)) continue;
+      for (const f of readdirSync(plansDir).filter(f => f.endsWith('.md') && !/^(readme|index|template)\.md$/i.test(f)).sort()) found.push({ rel: `thoughts/${owner}/plans/${f}`, path: join(plansDir, f), name: f });
+    }
+    // Newest first: the date at the front of the name, else the file's last commit (a checkout's file times are all
+    // the moment it was cloned), else the file's time.
+    const committed = (p) => { const r = spawnSync('git', ['-C', dir, 'log', '-1', '--format=%cs', '--', relative(dir, p)], { encoding: 'utf8' }); return r.status === 0 ? r.stdout.trim() : ''; };
+    const when = (x) => /^(\d{4}-\d{2}-\d{2})/.exec(x.name)?.[1] || committed(x.path) || new Date(statSync(x.path).mtimeMs).toISOString().slice(0, 10);
+    found.sort((a, b) => when(b).localeCompare(when(a)) || a.rel.localeCompare(b.rel));
+    const take = all ? found : found.slice(0, 10);
+    for (const x of take) {
+      const text = readFileSync(x.path, 'utf8');
+      // Research the plan names by path, when the file is there.
+      const named = [...new Set(text.match(/thoughts\/[\w.-]+\/research\/[\w.-]+\.md/g) ?? [])].filter(r => { try { return statSync(join(dir, r)).isFile(); } catch { return false; } });
+      items.push({ label: x.rel, line: `${x.rel}${named.length ? ` (+ ${named.join(', ')})` : ''}`, file: x.path, fallback: words(x.name), extras: named.map(r => ({ name: r, path: join(dir, r) })) });
+    }
+    if (take.length < found.length) items.leftOut = found.length - take.length;
+  }
+
+  if (!items.length) { say('No plans found.'); return; }
+  for (const it of items) say(it.line);
+  if (items.leftOut) say(`${items.leftOut} older plan${items.leftOut === 1 ? '' : 's'} left out: run again with --all to import every one.`);
+  if (dry) return;
+  const cfg = config();
   let made = 0;
-  for (const slug of slugs) {
-    const folder = join(root, slug);
-    const md = readdirSync(folder).filter(f => f.endsWith('.md'));
-    const byTime = (a, b) => statSync(join(folder, b)).mtimeMs - statSync(join(folder, a)).mtimeMs;
-    const planFile = md.includes('plan.md') ? 'plan.md' : md.includes('implementation-plan.md') ? 'implementation-plan.md' : md.filter(f => /plan/i.test(f)).sort(byTime)[0];
-    if (!planFile) { say(`${slug}: no plan file, skipped`); continue; }
-    const extras = ['research.md', 'design.md', 'design-discussion.md', 'structure.md', 'structure-outline.md'].filter(f => md.includes(f) && f !== planFile);
-    say(`${slug}: ${planFile}${extras.length ? ` (+ ${extras.join(', ')})` : ''}`);
-    if (dry) continue;
-    const plan = readFileSync(join(folder, planFile), 'utf8');
+  for (const it of items) {
+    const plan = noFront(readFileSync(it.file, 'utf8'));
     const heading = /^#\s+(.+)$/m.exec(plan)?.[1]?.trim();
-    const words = slug.replace(/[-_]+/g, ' ').trim();
-    const title = (heading || (words.charAt(0).toUpperCase() + words.slice(1))).slice(0, 200);
+    // A heading that says only "Plan" ("Phase 4 — Plan", "Implementation Plan") names nothing: the task's name does.
+    const generic = !heading || /^(?:(?:phase|step)\s*\d*\s*[—–:.-]*\s*)?(?:implementation\s+)?plan$/i.test(heading);
+    const title = (generic ? it.fallback : heading).slice(0, 200);
     let body = plan.replace(/\s*$/, '\n');
-    for (const f of extras) body += `\n## Appendix: ${f}\n\n${readFileSync(join(folder, f), 'utf8').replace(/\s*$/, '\n')}`;
-    if (body.length > 100_000) body = `${body.slice(0, 99_000)}\n\n(cut: the task's files were longer than a plan may be)\n`;
+    for (const e of it.extras) body += `\n## Appendix: ${e.name}\n\n${noFront(readFileSync(e.path, 'utf8')).replace(/\s*$/, '\n')}`;
+    if (body.length > 100_000) body = `${body.slice(0, 99_000)}\n\n(cut: the files were longer than a plan may be)\n`;
     const p = await fanoutCall(cfg, '/api/v1/plans', { title, body, thread_id: process.env.FORKIT_THREAD });
-    say(`  ${slug} → ${p.id} ${cfg.url}/plans/${p.id}`);
+    say(`  ${it.label} → ${p.id} ${cfg.url}/plans/${p.id}`);
     made += 1;
   }
-  if (!dry) say(`${made} plan${made === 1 ? '' : 's'} sent for review.`);
+  say(`${made} plan${made === 1 ? '' : 's'} sent for review.`);
 }
 
 /**
@@ -1525,7 +1570,7 @@ const HELP = `forkit: the coordination system for agent teams
   forkit fanout create ... --plan ID    only once a person approved that plan's current version
   forkit plan submit FILE [--title T] [--plan ID] [--thread ID] [--phases a,b,c] [--conflict LINE:PHASE:WHY]... [--wait [S]]  a plan people review and approve first; --plan sends a new version; --phases names approval steps (research,design,plan); --conflict marks a line that changes an earlier phase; --wait exits 0 approved, 1 changes, 2 waiting, 3 rejected, 4 a person edited it
   forkit plan show ID                   a plan's state, version, phases and comments
-  forkit import humanlayer [DIR] [--dry-run]  HumanLayer task files (.humanlayer/tasks/*) as Forkit plans
+  forkit import humanlayer [DIR] [--dry-run] [--all]  HumanLayer plans (thoughts/*/plans/, .humanlayer/tasks/) as Forkit plans
   forkit daemon --exec CMD              run every factory's agents on this machine as runs are asked for
   forkit fanout create ... --repo URL [--branch B]  each agent works in its own fork of URL (public repositories)
   forkit repo clone [DIR] | info        (a fan-out's agent) clone your fork; git asks Forkit for a fresh token each time
