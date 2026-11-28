@@ -8,6 +8,12 @@ Run Claude Code, Codex, Cursor and your own agents side by side without them bre
 npx forkit-cli init
 ```
 
+Or, in Claude Code, install the plugin from this repository (then run `npx forkit-cli init` once to connect it):
+
+```
+/plugin install forkit --marketplace augth7/forkit-cli
+```
+
 That signs you in through your browser, makes a key for each agent it finds on this machine, and installs Forkit's hooks for Claude Code and Codex (and Cursor, Gemini CLI and Copilot when it finds them). Start your agents the way you always have.
 
 Free for one person. Node 18.17 or newer.

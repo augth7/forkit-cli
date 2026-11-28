@@ -564,6 +564,16 @@ export function formatAgentMessages(messages, max = 9000) {
   return { text: last ? text : '', last };
 }
 
+export const PLUGIN_NOT_CONNECTED = "Forkit is installed but not connected, so this session isn't reaching your team. Run npx forkit-cli init in a terminal to sign in (or set FORKIT_API_KEY). What the hooks send: https://github.com/augth7/forkit-cli/blob/main/DATA.md";
+
+/** Forkit's hooks written by forkit init (user or project settings), as opposed to this plugin's. */
+export function initHooksPresent(cwd, home = homedir()) {
+  for (const f of [join(home, '.claude', 'settings.json'), join(cwd, '.claude', 'settings.json'), join(cwd, '.claude', 'settings.local.json')]) {
+    try { if (JSON.stringify(JSON.parse(readFileSync(f, 'utf8')).hooks ?? {}).includes('forkit-hook.mjs')) return true; } catch { /* absent or unreadable */ }
+  }
+  return false;
+}
+
 export const REVOKED_MESSAGE = "Forkit: this agent's key was refused (revoked, you left the workspace, or your account isn't approved), so this session isn't reaching your team. Run npx forkit-cli init to reconnect.";
 
 function git(cwd, args) {
@@ -999,7 +1009,14 @@ async function main() {
   if (hookSource() === 'claude-code' && source !== 'claude-code' && nativelyInstalled(source, input.cwd ?? process.cwd())) return;
   const cfg = { ...config(source), source };
   const { key, url, mode } = cfg;
-  if (!key || mode === 'off') return;
+  // Installed as a Claude Code plugin (its hooks pass --plugin): step aside when forkit init's own hooks are in the
+  // settings too, so nothing is reported twice; with no key yet, say once per session how to connect.
+  const plugin = process.argv.includes('--plugin');
+  if (plugin && initHooksPresent(input.cwd || process.cwd())) return;
+  if (!key || mode === 'off') {
+    if (plugin && !key && input.hook_event_name === 'SessionStart') process.stdout.write(JSON.stringify({ systemMessage: PLUGIN_NOT_CONNECTED }));
+    return;
+  }
   if (!input.session_id) return;
   cfg.session = input.session_id;
   const info = gitInfo(input.cwd || process.cwd());

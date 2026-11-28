@@ -1,0 +1,16 @@
+{
+  "name": "forkit",
+  "owner": {
+    "name": "Forkit"
+  },
+  "metadata": {
+    "description": "Forkit: the coordination system for agent teams."
+  },
+  "plugins": [
+    {
+      "name": "forkit",
+      "source": "./plugins/forkit",
+      "description": "Keeps parallel coding agents from breaking each other's work: file claims, a merge check, patches between agents, and permission requests through your rules before a person."
+    }
+  ]
+}
