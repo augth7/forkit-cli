@@ -1,6 +1,6 @@
 {
   "name": "forkit",
-  "version": "0.4.4",
+  "version": "0.4.5",
   "description": "Keeps parallel coding agents from breaking each other's work: file claims, a merge check before an agent stops, messages and patches between agents, and permission requests answered by your rules before they reach a person. Sends session events to forkit-mcp.com (see DATA.md); run npx forkit-cli init to connect.",
   "author": {
     "name": "Forkit",

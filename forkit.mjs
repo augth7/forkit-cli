@@ -16,7 +16,7 @@
 import { spawn, execFileSync, spawnSync } from 'node:child_process';
 import { readFileSync, writeFileSync, mkdirSync, chmodSync, copyFileSync, existsSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { join, basename, dirname, relative } from 'node:path';
+import { join, basename, dirname, relative, resolve } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { repoCredentialHelper, REPO_HOSTS, mergeCheck, mergeReason } from './forkit-hook.mjs';
@@ -1105,29 +1105,56 @@ async function applyPatch(argv) {
     out(`${id} applies cleanly here (${files}). Nothing was changed.`);
     return;
   }
+  // A sandbox may keep .git read-only (Codex's workspace-write does): then nothing here touches the index or .git, and
+  // the backup goes to the temporary folder (found in the parallel-agents pilot, 29 Nov 2026: EPERM creating .git/forkit).
+  const gitDir = (git(['rev-parse', '--git-dir']).stdout || '.git').trim();
+  const indexWritable = gitDirWritable(gitDir);
   let backup = null;
   if (argv.includes('--replace')) {
     // The sender's version already holds what this checkout changed (one agent built both): keep this checkout's own
     // change to those files as a backup patch, put the files back as they were at HEAD, then apply theirs.
-    const gitDir = (git(['rev-parse', '--git-dir']).stdout || '.git').trim();
-    mkdirSync(join(gitDir, 'forkit'), { recursive: true });
-    backup = join(gitDir, 'forkit', `${id}-mine.patch`);
     const untracked = paths.filter(p => existsSync(p) && git(['ls-files', '--error-unmatch', '--', p]).status !== 0);
-    if (untracked.length) git(['add', '-N', '--', ...untracked]);
-    writeFileSync(backup, git(['diff', 'HEAD', '--', ...paths]).stdout || '');
+    let mine;
+    if (indexWritable) {
+      mkdirSync(join(gitDir, 'forkit'), { recursive: true });
+      backup = join(gitDir, 'forkit', `${id}-mine.patch`);
+      if (untracked.length) git(['add', '-N', '--', ...untracked]);
+      mine = git(['diff', 'HEAD', '--', ...paths]).stdout || '';
+    } else {
+      const dir = join(tmpdir(), 'forkit-backups');
+      mkdirSync(dir, { recursive: true });
+      backup = join(dir, `${id}-mine-${Date.now()}.patch`);
+      mine = (git(['diff', 'HEAD', '--', ...paths]).stdout || '')
+        + untracked.map(p => git(['diff', '--no-index', '--', '/dev/null', p]).stdout || '').join('');
+    }
+    writeFileSync(backup, mine);
     for (const p of paths) {
-      git(['reset', '-q', '--', p]);
-      if (git(['cat-file', '-e', `HEAD:${p}`]).status === 0) git(['checkout', 'HEAD', '--', p]);
-      else if (existsSync(p)) rmSync(p, { force: true });
+      const atHead = git(['cat-file', '-e', `HEAD:${p}`]).status === 0;
+      if (indexWritable) {
+        git(['reset', '-q', '--', p]);
+        if (atHead) git(['checkout', 'HEAD', '--', p]);
+        else if (existsSync(p)) rmSync(p, { force: true });
+      } else if (atHead) {
+        const shown = spawnSync('git', ['show', `HEAD:${p}`], { maxBuffer: 50 * 1024 * 1024 });
+        mkdirSync(dirname(resolve(p)), { recursive: true });
+        writeFileSync(p, shown.stdout);
+      } else if (existsSync(p)) rmSync(p, { force: true });
     }
   }
-  const r = git(['apply', '--3way', '--whitespace=nowarn', file]);
+  const r = git(['apply', ...(indexWritable ? ['--3way'] : []), '--whitespace=nowarn', file]);
   if (r.status !== 0) {
-    throw new Error(`${id} did not apply cleanly (${files}): ${(r.stderr || '').trim()}\nConflicting parts are marked in the files; resolve them, or ask the sender.`
+    throw new Error(`${id} did not apply cleanly (${files}): ${(r.stderr || '').trim()}\n`
+      + (indexWritable ? 'Conflicting parts are marked in the files; resolve them, or ask the sender.' : 'Nothing was changed by the patch (this checkout\'s .git cannot be written, so it is all or nothing); ask the sender, or make the change by hand.')
       + (backup ? `\nYour own change is kept in ${backup}.` : `\nIf it already includes your change (the sender built both), run: forkit apply ${id} --replace (yours is kept as a backup patch).`));
   }
   if (backup) out(`Your own change to those files was set aside; backup: ${backup} (git apply it to bring it back).`);
-  out(`Applied ${id}: ${files}. Check it with git status and git diff HEAD (new files are staged).`);
+  out(`Applied ${id}: ${files}. Check it with git status and git diff HEAD${indexWritable ? ' (new files are staged)' : ''}.`);
+}
+
+/** Whether git's own folder can be written here: tried, since a sandbox may refuse writes that access() allows. */
+function gitDirWritable(gitDir) {
+  const probe = join(gitDir, `forkit-probe-${process.pid}`);
+  try { writeFileSync(probe, ''); rmSync(probe, { force: true }); return true; } catch { return false; }
 }
 
 /**

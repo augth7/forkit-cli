@@ -656,6 +656,30 @@ export function liveDiffDue(key, tool, lastAt, now, env = process.env) {
   return now - (Number(lastAt) || 0) >= every * 1000;
 }
 
+/** Whether this agent's work is compared with peers' and held at the end of its turn: a fan-out's key, or FORKIT_MERGE_CHECK=1; 0 turns it off. */
+export function mergeScope(cfg, env = process.env) {
+  return (/^fo_/.test(cfg.key ?? '') || env.FORKIT_MERGE_CHECK === '1') && env.FORKIT_MERGE_CHECK !== '0';
+}
+
+/**
+ * What an agent is told at the end of its turn when a peer's claim refused one of its edits and that edit is still
+ * unmade. `free`: the claim is gone, so the edit can be made now; otherwise who still holds it.
+ * Found in the parallel-agents pilot (29 Nov 2026): a refused agent wrote only tests and stopped, and its feature was
+ * never built.
+ */
+export function claimHoldReason(paths, { free, holder, pattern } = {}) {
+  const files = paths.slice(0, 8).join(', ');
+  if (free) {
+    return `Before you finish: earlier your edit to ${files} was refused because another agent had claimed it in Forkit. That claim is gone, so ${paths.length > 1 ? 'they are' : 'it is'} free now. `
+      + 'Your task is not done until your own change is made there: make it now, then check with forkit check-merge. '
+      + 'If you agreed with that agent that it makes this change for you, read your Forkit messages and make sure the change is in before you finish.';
+  }
+  const who = holder || 'another agent';
+  return `Before you finish: your edit to ${files} was refused because ${who} still claims ${pattern || files} in Forkit, and your task needs that change. `
+    + `Do not stop with it unmade: ask ${who} to release the file or to make your change, with forkit message --to ${who} -m "TEXT", `
+    + `or send them your change with forkit share --to ${who} -- PATHS. ${FORKIT_HOWTO}`;
+}
+
 /**
  * Sends this checkout's diff from a detached process, so the hook answers at once (found in review, 26 Nov 2026: run
  * inside PostToolUse, whose limit is 5 s, a slow git or Forkit stalled the agent and lost the hook's output).
@@ -675,18 +699,24 @@ function sendDiffLater(cfg, cwd) {
  * the calls in fallbacks and variables (`F=...; $F check-merge`), which cannot be told apart from running anything, so
  * they went for approval and, with nobody to answer, were denied (27 Nov 2026).
  */
+// The plain `forkit` first: a runner or sandbox that installs Forkit runs that one; npx fetches whatever npm has
+// (found in the parallel-agents pilot, 29 Nov 2026: Codex ran the npm release while Claude ran the installed CLI).
 export const FORKIT_HOWTO = 'Forkit commands run without anyone approving them when each is one plain command: '
-  + 'npx -y forkit-cli check-merge, npx -y forkit-cli messages, npx -y forkit-cli share --to AGENT -- PATHS, '
-  + 'npx -y forkit-cli apply ID, npx -y forkit-cli message --to AGENT -m "TEXT" (or forkit … where it is installed). '
+  + 'forkit check-merge, forkit messages, forkit share --to AGENT -- PATHS, forkit apply ID, forkit message --to AGENT -m "TEXT". '
+  + 'Where forkit is not installed, put npx -y forkit-cli in front instead (npx -y forkit-cli check-merge, and so on). '
   + 'Do not put them in a variable, a script or a fallback chain: those are sent for approval, and here nobody answers.';
 
 /** What an agent is told when its work would not merge with a peer's. */
 export function mergeReason(r) {
   const list = r.conflicts.slice(0, 8).map(c => `${c.file}: your lines ${c.yours} and ${c.with}'s lines ${c.theirs}`).join('; ');
-  // One of the two builds the version with both changes; the merge check says which (the same on both sides).
-  const builds = r.conflicts.filter(c => c.combine === 'you').map(c => c.with);
-  const waits = [...new Set(r.conflicts.filter(c => c.combine === 'them').map(c => c.with))];
-  const who = (builds.length ? `You build the combined version with ${[...new Set(builds)].join(', ')}: apply their patch with forkit apply ID --replace (or make their change by hand), add your own change on top so both are in, then send the result with forkit share --to ${[...new Set(builds)][0]} -- PATHS. ` : '')
+  // One of the two builds the version with both changes; the merge check says which (the same on both sides). A peer
+  // that has finished is never the builder (the server says `present: false`): its copy will not change again.
+  const gone = new Set((r.peers ?? []).filter(p => p.present === false).map(p => p.name));
+  const builds = [...new Set(r.conflicts.filter(c => c.combine === 'you' && !gone.has(c.with)).map(c => c.with))];
+  const alone = [...new Set(r.conflicts.filter(c => gone.has(c.with)).map(c => c.with))];
+  const waits = [...new Set(r.conflicts.filter(c => c.combine === 'them' && !gone.has(c.with)).map(c => c.with))];
+  const who = (alone.length ? `You build the combined version alone: ${alone.join(', ')} has finished and will not change its copy again, so those lines must end up exactly as in its copy. Take its version of them (forkit apply ID --replace if it sent you a patch), put your own change where it does not touch those lines or the lines next to them, and check again with forkit check-merge. ` : '')
+    + (builds.length ? `You build the combined version with ${builds.join(', ')}: apply their patch with forkit apply ID --replace (or make their change by hand), add your own change on top so both are in, then send the result with forkit share --to ${builds[0]} -- PATHS. ` : '')
     + (waits.length ? `${waits.join(', ')} builds the combined version: send them your change with forkit share if you have not, wait for their combined patch in your Forkit messages, apply it with forkit apply ID --replace, then check again. ` : '');
   return `Before you finish: your current change would not merge with your peers' work (${list}). ${who}`
     + 'When two copies change the same or adjacent lines, the changes must be identical in both, or made by only one of you. '
@@ -1064,6 +1094,12 @@ async function main() {
       const h = r.holder ?? {};
       const why = `${h.agent_name || 'Another agent'} has claimed ${h.pattern || rel} in Forkit${h.reason ? ` (${h.reason})` : ''} until ${h.expires_at || 'later'}, so this edit to ${rel} was not made. Work on something else, or ask ${h.agent_name || 'that agent'} with a Forkit message.`;
       emit({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: why } });
+      // Remembered, so the end of the turn can hold an agent that would otherwise stop with this edit unmade (claimHold).
+      if (mergeScope(cfg)) {
+        const was = s?.refused && typeof s.refused === 'object' ? s.refused : {};
+        const refusedNow = Object.fromEntries(Object.entries({ ...was, [rel]: { by: h.agent_name ?? null, pattern: h.pattern ?? rel } }).slice(-20));
+        writeSession(input.session_id, { ...(s ?? {}), refused: refusedNow });
+      }
     } else if (cfg.stopped) {
       writeSession(input.session_id, { ...(s ?? {}), stopped: cfg.stopped });
       sayStop();
@@ -1206,15 +1242,56 @@ async function main() {
   const autoHolds = holdsSetting === 'auto';
   const hardHolds = Math.max(0, Number(process.env.FORKIT_MERGE_MAX_HOLDS ?? 10));
   const maxHolds = Math.min(autoHolds ? Infinity : (Number(holdsSetting) >= 0 ? Number(holdsSetting) : 3), hardHolds);
+  const waitSetting = process.env.FORKIT_MERGE_WAIT ?? '300';
+  const autoWait = waitSetting === 'auto';
+  const capMs = Math.min(autoWait ? Infinity : Math.max(0, Number(waitSetting) || 0) * 1000, Math.max(0, Number(process.env.FORKIT_MERGE_MAX ?? 840)) * 1000);
+  const pollMs = Math.max(0.2, Number(process.env.FORKIT_MERGE_POLL ?? 15)) * 1000;
+  const sleep = (ms) => new Promise(done => setTimeout(done, ms));
+
+  // ── claim hold ──────────────────────────────────────────────────────────
+  // An edit a peer's claim refused, still unmade (an edit to that path since removes it): the agent is not let go
+  // with its change unmade. While the claim is held it waits (within the merge wait's caps) for the claim to go or
+  // a message to arrive; then it is told the file is free (once per path) or who still holds it. At most
+  // FORKIT_CLAIM_HOLDS holds a session (default 2). Found in the parallel-agents pilot (29 Nov 2026).
+  let refusedPaths = session?.refused && typeof session.refused === 'object' ? { ...session.refused } : {};
+  if (event === 'PostToolUse') for (const p of editedPaths(input, info)) delete refusedPaths[p];
+  let claimHolds = session?.claim_holds ?? 0;
+  const maxClaimHolds = Math.max(0, Number(process.env.FORKIT_CLAIM_HOLDS ?? 2) || 0);
+  if (event === 'Stop' && !out.decision && !refused && !cfg.stopped && mergeScope(cfg) && session?.thread_id
+    && claimHolds < maxClaimHolds && Object.keys(refusedPaths).length) {
+    const paths = Object.keys(refusedPaths).slice(0, 20);
+    const look = () => call(cfg, `/api/v1/leases/check?${paths.map(p => `path=${encodeURIComponent(p)}`).join('&')}&thread=${encodeURIComponent(session.thread_id)}`, undefined, TIMEOUT_MS).catch(() => null);
+    const until = Date.now() + capMs;
+    let r = await look();
+    let heard = '';
+    while (r?.blocked && Date.now() + pollMs <= until) {
+      const secs = Math.max(1, Math.round(pollMs / 1000));
+      const got = await call(cfg, `/api/v1/messages/wait?thread=${encodeURIComponent(session.thread_id)}&after=${mseq}&timeout=${secs}`, undefined, (secs + 15) * 1000).catch(() => null);
+      if (!got) await sleep(pollMs); // a failed call must not spin
+      const { text, last } = formatAgentMessages(got?.messages, 9000);
+      if (last) { mseq = last; heard = text; }
+      r = await look();
+      if (heard) break; // what the holder said is worth acting on now
+    }
+    if (r) {
+      if (r.blocked) {
+        const h = r.holder ?? {};
+        out.reason = claimHoldReason(paths, { holder: h.agent_name, pattern: h.pattern });
+      } else {
+        out.reason = claimHoldReason(paths, { free: true });
+        refusedPaths = {}; // told once
+      }
+      if (heard) out.reason = `${out.reason}\n\n${heard}`;
+      out.decision = 'block';
+      claimHolds += 1;
+    }
+  }
+
   // Claude continuing because of a Stop hook: as many holds as the setting allows. A fresh stop: checked until the hard cap.
   if (event === 'Stop' && !out.decision && !refused && !cfg.stopped && mergeHolds < (input.stop_hook_active ? maxHolds : hardHolds)
-    && (/^fo_/.test(cfg.key ?? '') || process.env.FORKIT_MERGE_CHECK === '1') && process.env.FORKIT_MERGE_CHECK !== '0') {
+    && mergeScope(cfg)) {
     const cwd = input.cwd ?? process.cwd();
-    const waitSetting = process.env.FORKIT_MERGE_WAIT ?? '300';
-    const autoWait = waitSetting === 'auto';
-    const capMs = Math.min(autoWait ? Infinity : Math.max(0, Number(waitSetting) || 0) * 1000, Math.max(0, Number(process.env.FORKIT_MERGE_MAX ?? 840)) * 1000);
     const quietMs = Math.max(1, Number(process.env.FORKIT_MERGE_QUIET ?? 180)) * 1000;
-    const pollMs = Math.max(0.2, Number(process.env.FORKIT_MERGE_POLL ?? 15)) * 1000;
     const until = Date.now() + capMs;
     // Under "auto", worth waiting for only while some peer that has not checked in is visibly at work.
     const worthWaiting = (r) => !autoWait || (r.peers ?? []).some(p => !p.checked && p.open && p.last_seen_at && Date.now() - Date.parse(p.last_seen_at) < quietMs);
@@ -1234,14 +1311,20 @@ async function main() {
         // wait by itself (that needs a command nobody approves in a sandbox): the hold waits for the builder's next
         // message, inside the same cap, and hands it over (found in a real fan-out, 27 Nov 2026: the waiting agent gave
         // up a minute before the combined patch arrived).
+        // Between waits it checks again: a builder that has finished meanwhile hands the building to this agent
+        // (found in the parallel-agents pilot, 29 Nov 2026: an agent asked a departed builder for twelve minutes).
         if (session?.thread_id && r.conflicts.every(c => c.combine === 'them')) {
           for (;;) {
             const left = Math.floor((until - Date.now()) / 1000);
             if (left < 1) break;
-            const got = await call(cfg, `/api/v1/messages/wait?thread=${encodeURIComponent(session.thread_id)}&after=${mseq}&timeout=${Math.min(left, 110)}`, undefined, (Math.min(left, 110) + 15) * 1000).catch(() => null);
+            const wait = Math.min(left, Math.max(1, Math.round(Math.max(pollMs, 30_000) / 1000)), 110);
+            const got = await call(cfg, `/api/v1/messages/wait?thread=${encodeURIComponent(session.thread_id)}&after=${mseq}&timeout=${wait}`, undefined, (wait + 15) * 1000).catch(() => null);
             const { text, last } = formatAgentMessages(got?.messages, 9000);
             if (last) { mseq = last; out.reason = `${out.reason}\n\n${text}`; break; }
             if (!got) break;
+            const again = await mergeCheck(cfg, cwd).catch(() => null);
+            if (again?.clean) { delete out.decision; delete out.reason; break; }
+            if (again?.conflicts?.some(c => c.combine === 'you')) { out.reason = mergeReason(again); break; }
           }
         }
         mergeHolds += 1;
@@ -1264,7 +1347,7 @@ async function main() {
   if (cfg.stopped) sayStop();
   else if (Object.keys(out).length) emit(out);
   if (session?.thread_id || cfg.stopped) {
-    writeSession(input.session_id, { thread_id: session?.thread_id, seq: seen, mseq, leases, leases_at: leasesAt, ...(mergeHolds ? { merge_holds: mergeHolds, merge_seen: mergeSeen } : {}), ...(diffAt ? { diff_at: diffAt } : {}), ...(cfg.stopped || session?.stopped ? { stopped: cfg.stopped || session.stopped } : {}) });
+    writeSession(input.session_id, { thread_id: session?.thread_id, seq: seen, mseq, leases, leases_at: leasesAt, ...(mergeHolds ? { merge_holds: mergeHolds, merge_seen: mergeSeen } : {}), ...(Object.keys(refusedPaths).length ? { refused: refusedPaths } : {}), ...(claimHolds ? { claim_holds: claimHolds } : {}), ...(diffAt ? { diff_at: diffAt } : {}), ...(cfg.stopped || session?.stopped ? { stopped: cfg.stopped || session.stopped } : {}) });
   }
 }
 
