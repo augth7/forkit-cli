@@ -1270,6 +1270,8 @@ async function main() {
       if (!got) await sleep(pollMs); // a failed call must not spin
       const { text, last } = formatAgentMessages(got?.messages, 9000);
       if (last) { mseq = last; heard = text; }
+      // Its diff keeps it "present" for its peers, who would otherwise take an idle thread for an agent that has left.
+      if (/^fo_/.test(cfg.key ?? '')) await mergeCheck(cfg, input.cwd ?? process.cwd()).catch(() => null);
       r = await look();
       if (heard) break; // what the holder said is worth acting on now
     }
@@ -1295,8 +1297,15 @@ async function main() {
     const until = Date.now() + capMs;
     // Under "auto", worth waiting for only while some peer that has not checked in is visibly at work.
     const worthWaiting = (r) => !autoWait || (r.peers ?? []).some(p => !p.checked && p.open && p.last_seen_at && Date.now() - Date.parse(p.last_seen_at) < quietMs);
+    // A peer that has checked in but is still at work (its session open and active) may yet change what it sent: the
+    // agent that finished first stays while it can still build the combined version (found in the re-trial, 29 Nov 2026:
+    // the first agent left after its peer's early diff, and the peer later conflicted with it alone). A peer whose turn
+    // has ended reads idle, so two finished agents do not wait on each other. Only a peer that changes one of this
+    // agent's files or was refused one of its claims counts (review, 30 Nov 2026: in a large fan-out some peer is
+    // always busy, and every agent waited the whole merge wait at every turn).
+    const atWork = (r) => (r.peers ?? []).some(p => p.checked && p.open && (p.overlaps || p.waiting_on_you) && p.last_seen_at && Date.now() - Date.parse(p.last_seen_at) < quietMs);
     let r = await mergeCheck(cfg, cwd).catch(() => null);
-    while (r && r.clean && r.waiting_for?.length && worthWaiting(r) && Date.now() + pollMs <= until) {
+    while (r && r.clean && ((r.waiting_for?.length && worthWaiting(r)) || atWork(r)) && Date.now() + pollMs <= until) {
       await new Promise(done => setTimeout(done, pollMs));
       r = await mergeCheck(cfg, cwd).catch(() => r);
     }
@@ -1331,6 +1340,18 @@ async function main() {
         mergeSeen = [...mergeSeen, mark].slice(-50);
       }
     }
+  }
+
+  // ── the end of a fan-out agent's turn releases its claims ────────────────
+  // Only once it is let go (no hold above), only a fan-out's key (one agent per key), and only this session's claims
+  // and the key's claims made without a session (`forkit claim` in its shell). Its peers should not wait for it: Codex
+  // sends no SessionEnd (0.160), and an agent's own `git commit && forkit release` stops at a commit its sandbox
+  // refuses (found in the re-trial, 29 Nov 2026: a claim outlived its agent and held its peer thirteen minutes; review
+  // the same day: release only after the holds, and never another session's claims).
+  if (event === 'Stop' && !out.decision && !refused && !cfg.stopped && /^fo_/.test(cfg.key ?? '') && session?.thread_id) {
+    const all = await call(cfg, `/api/v1/leases?thread=${encodeURIComponent(session.thread_id)}`, undefined, TIMEOUT_MS).catch(() => null);
+    const ids = (all?.leases ?? []).filter(l => l.mine).map(l => l.id).slice(0, 200);
+    if (ids.length) await call(cfg, '/api/v1/leases/release', { ids }, TIMEOUT_MS).catch(() => null);
   }
 
   // A fan-out agent's change so far, for the person watching its fan-out's page.

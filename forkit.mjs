@@ -1144,7 +1144,7 @@ async function applyPatch(argv) {
   const r = git(['apply', ...(indexWritable ? ['--3way'] : []), '--whitespace=nowarn', file]);
   if (r.status !== 0) {
     throw new Error(`${id} did not apply cleanly (${files}): ${(r.stderr || '').trim()}\n`
-      + (indexWritable ? 'Conflicting parts are marked in the files; resolve them, or ask the sender.' : 'Nothing was changed by the patch (this checkout\'s .git cannot be written, so it is all or nothing); ask the sender, or make the change by hand.')
+      + (indexWritable ? 'Conflicting parts are marked in the files; resolve them, or ask the sender.' : `The patch was not applied (this checkout's .git cannot be written, so it is all or nothing)${backup ? ', and your own change to those files was set aside first: bring it back from the backup below' : ''}; ask the sender, or make the change by hand.`)
       + (backup ? `\nYour own change is kept in ${backup}.` : `\nIf it already includes your change (the sender built both), run: forkit apply ${id} --replace (yours is kept as a backup patch).`));
   }
   if (backup) out(`Your own change to those files was set aside; backup: ${backup} (git apply it to bring it back).`);

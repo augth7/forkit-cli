@@ -1,6 +1,6 @@
 {
   "name": "forkit-cli",
-  "version": "0.4.5",
+  "version": "0.4.6",
   "description": "Run Claude Code, Codex, Cursor and any coding agent in parallel without collisions: file claims, merge checks, patches between agents, permission requests, approved plans and fan-outs of up to 1,000 agents.",
   "keywords": [
     "mcp",
